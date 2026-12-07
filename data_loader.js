@@ -21,59 +21,111 @@
   const cache = { sfx: {}, bgm: {}, career: {} };
 
   // ── 유틸: CSV 파싱 ──────────────────────────────────────────
-  function parseCSV(text) {
-    const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
-    if (lines.length < 2) return [];
+  function parseCSV(text, requiredHeaders) {
+    const input = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+    const records = [];
+    let row = [];
+    let field = '';
+    let quoted = false;
+    let closedQuote = false;
 
-    const headers = splitCSVLine(lines[0]);
-    const rows = [];
-
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      const values = splitCSVLine(line);
-      const obj = {};
-      headers.forEach((h, idx) => { obj[h.trim()] = (values[idx] || '').trim(); });
-      rows.push(obj);
+    function finishField() {
+      row.push(field);
+      field = '';
+      closedQuote = false;
     }
-    return rows;
-  }
 
-  // RFC 4180 준수 CSV 한 줄 파싱 (쌍따옴표 내 쉼표 처리)
-  function splitCSVLine(line) {
-    const result = [];
-    let cur = '';
-    let inQuote = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (ch === '"') {
-        if (inQuote && line[i + 1] === '"') { cur += '"'; i++; }
-        else { inQuote = !inQuote; }
-      } else if (ch === ',' && !inQuote) {
-        result.push(cur); cur = '';
+    function finishRecord() {
+      finishField();
+      if (row.some(value => value.trim() !== '')) records.push(row);
+      row = [];
+    }
+
+    for (let i = 0; i < input.length; i++) {
+      const ch = input[i];
+      if (quoted) {
+        if (ch === '"' && input[i + 1] === '"') { field += '"'; i++; }
+        else if (ch === '"') { quoted = false; closedQuote = true; }
+        else field += ch;
+      } else if (ch === ',') {
+        finishField();
+      } else if (ch === '\n') {
+        finishRecord();
+      } else if (closedQuote) {
+        if (ch !== ' ' && ch !== '\t') throw new Error('Unexpected character after quoted CSV field');
+      } else if (ch === '"' && field.trim() === '') {
+        field = '';
+        quoted = true;
       } else {
-        cur += ch;
+        field += ch;
       }
     }
-    result.push(cur);
-    return result;
+    if (quoted) throw new Error('Unclosed quoted CSV field');
+    finishRecord();
+
+    const headers = (records.shift() || []).map(h => h.trim());
+    if (!requiredHeaders.every(h => headers.includes(h))) throw new Error('Missing required CSV headers');
+    return records.map(values => Object.fromEntries(headers.map((h, i) => [h, (values[i] ?? '').trim()])));
   }
 
   // ── 유틸: YouTube ID 추출 ───────────────────────────────────
-  function extractYouTubeId(url) {
-    if (!url) return null;
-    const m = url.match(/(?:v=|youtu\.be\/)([^&?/\s]+)/);
-    return m ? m[1] : null;
+  function parseYouTubeTime(value) {
+    if (value === null) return null;
+    const text = value.trim();
+    const parts = text.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/i);
+    let seconds;
+    if (/^\d+$/.test(text)) {
+      seconds = Number(text);
+    } else if (text && parts) {
+      seconds = Number(parts[1] || 0) * 3600 + Number(parts[2] || 0) * 60 + Number(parts[3] || 0);
+    } else {
+      return null;
+    }
+    return Number.isSafeInteger(seconds) ? seconds : null;
+  }
+
+  function parseYouTubeLink(value) {
+    if (!value) return null;
+    let url;
+    try {
+      url = new URL(value.trim().replace(/&amp;/gi, '&'));
+    } catch {
+      return null;
+    }
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+
+    const host = url.hostname.toLowerCase();
+    const path = url.pathname.split('/').filter(Boolean);
+    const params = url.searchParams;
+    let id;
+    if (host === 'youtu.be' || host === 'www.youtu.be') {
+      if (path.length === 1) id = path[0];
+    } else if (['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com'].includes(host)) {
+      if (path.length === 1 && path[0] === 'watch') id = params.get('v');
+      if (path.length === 2 && ['embed', 'shorts', 'live'].includes(path[0])) id = path[1];
+    } else if (['youtube-nocookie.com', 'www.youtube-nocookie.com'].includes(host)) {
+      if (path.length === 2 && path[0] === 'embed') id = path[1];
+    }
+    if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
+
+    const hash = new URLSearchParams(url.hash.slice(1));
+    const start = parseYouTubeTime(params.get('start')) ?? parseYouTubeTime(params.get('t'))
+      ?? parseYouTubeTime(hash.get('start')) ?? parseYouTubeTime(hash.get('t'));
+    const end = parseYouTubeTime(params.get('end')) ?? parseYouTubeTime(hash.get('end'));
+    return { id, start, end: end !== null && end > (start ?? 0) ? end : null };
   }
 
   // ── 유틸: YouTube iframe 엘리먼트 생성 ─────────────────────
-  function createIframe(videoId, isShorts) {
+  function createIframe(video, isShorts) {
     const wrapper = document.createElement('div');
     wrapper.className = isShorts ? 'yt-wrapper shorts-ratio' : 'yt-wrapper';
     const iframe = document.createElement('iframe');
     iframe.referrerPolicy = 'strict-origin-when-cross-origin';
     iframe.loading = 'lazy';
-    iframe.src = `https://www.youtube.com/embed/${videoId}`;
+    const embed = new URL('https://www.youtube.com/embed/' + video.id);
+    if (video.start !== null) embed.searchParams.set('start', String(video.start));
+    if (video.end !== null) embed.searchParams.set('end', String(video.end));
+    iframe.src = embed.href;
     iframe.frameBorder = '0';
     iframe.allowFullscreen = true;
     if (!isShorts) { iframe.width = '100%'; iframe.height = '100%'; }
@@ -138,29 +190,29 @@
           [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
         }
         shuffled.slice(0, 5).forEach(row => {
-          const videoId = extractYouTubeId(row.url);
-          if (!videoId) return;
+          const video = parseYouTubeLink(row.url);
+          if (!video) return;
           const item = document.createElement('div');
           item.className = 'yt-item';
           const title = document.createElement('h4');
           title.className = 'yt-song-title';
           title.textContent = row.title;
           item.appendChild(title);
-          item.appendChild(createIframe(videoId, false));
+          item.appendChild(createIframe(video, false));
           content.appendChild(item);
         });
       } else {
         // normal: 전체 표시
         items.forEach(row => {
-          const videoId = extractYouTubeId(row.url);
-          if (!videoId) return;
+          const video = parseYouTubeLink(row.url);
+          if (!video) return;
           const item = document.createElement('div');
           item.className = 'yt-item';
           const title = document.createElement('h4');
           title.className = 'yt-song-title';
           title.textContent = row.title;
           item.appendChild(title);
-          item.appendChild(createIframe(videoId, false));
+          item.appendChild(createIframe(video, false));
           content.appendChild(item);
         });
       }
@@ -225,11 +277,11 @@
         content.className = 'folder-content horizontal-scroll';
 
         items.forEach(row => {
-          const videoId = extractYouTubeId(row.url);
-          if (!videoId) return;
+          const video = parseYouTubeLink(row.url);
+          if (!video) return;
           const item = document.createElement('div');
           item.className = 'yt-item shorts-item';
-          item.appendChild(createIframe(videoId, true));
+          item.appendChild(createIframe(video, true));
           content.appendChild(item);
         });
 
@@ -242,15 +294,15 @@
         content.className = 'folder-content';
 
         items.forEach(row => {
-          const videoId = extractYouTubeId(row.url);
-          if (!videoId) return;
+          const video = parseYouTubeLink(row.url);
+          if (!video) return;
           const item = document.createElement('div');
           item.className = 'yt-item';
           const title = document.createElement('h4');
           title.className = 'yt-song-title';
           title.textContent = row.title;
           item.appendChild(title);
-          item.appendChild(createIframe(videoId, false));
+          item.appendChild(createIframe(video, false));
           content.appendChild(item);
         });
 
@@ -318,34 +370,56 @@
   // ══════════════════════════════════════════════════════════
   // fetch + 파싱 + 렌더링 통합 실행
   // ══════════════════════════════════════════════════════════
-  async function fetchCSV(path) {
+  const categoryHeaders = {
+    sfx: ['group_type', 'folder', 'title', 'url', 'order', 'visible'],
+    bgm: ['group_type', 'company', 'project', 'title', 'url', 'order', 'visible'],
+    career: ['item_type', 'period', 'title', 'description', 'image_url', 'order', 'visible'],
+  };
+  const renderers = { sfx: renderSFX, bgm: renderBGM, career: renderCareer };
+
+  async function fetchCSV(path, requiredHeaders) {
     const res = await fetch(path);
-    if (!res.ok) throw new Error(`CSV 로드 실패: ${path}`);
-    return parseCSV(await res.text());
+    if (!res.ok) throw new Error('CSV request failed (' + res.status + '): ' + path);
+    return parseCSV(await res.text(), requiredHeaders);
+  }
+
+  function renderCategory(category, lang) {
+    const entry = cache[category][lang];
+    if (entry && !entry.failed) {
+      renderers[category](entry.rows);
+      return;
+    }
+
+    const isCareer = category === 'career';
+    const primary = document.getElementById(isCareer ? 'career-timeline-list' : 'tracklist-' + category);
+    const projects = isCareer ? document.getElementById('career-project-grid') : null;
+    if (projects) projects.textContent = '';
+    if (!primary) return;
+    primary.textContent = '';
+    const status = document.createElement(isCareer ? 'li' : 'p');
+    status.setAttribute('role', 'status');
+    const isKorean = lang === 'kr';
+    status.textContent = entry?.failed
+      ? (isKorean ? '목록을 불러오지 못했습니다. 페이지를 새로고침해 주세요.' : 'Could not load this list. Refresh the page to try again.')
+      : (isKorean ? '목록을 불러오는 중입니다.' : 'Loading this list.');
+    primary.appendChild(status);
+  }
+
+  async function loadCategory(category, lang, path) {
+    try {
+      cache[category][lang] = { rows: await fetchCSV(path, categoryHeaders[category]) };
+    } catch (err) {
+      cache[category][lang] = { failed: true };
+      console.error('[data_loader] CSV load failed:', path, err);
+    }
+    if (getCurrentLang() === lang) renderCategory(category, lang);
   }
 
   async function loadAll() {
-    try {
-      // 두 언어 모두 병렬 로드
-      const [sfxEN, sfxKR, bgmEN, bgmKR, careerEN, careerKR] = await Promise.all([
-        fetchCSV(CSV_FILES.sfx.en),
-        fetchCSV(CSV_FILES.sfx.kr),
-        fetchCSV(CSV_FILES.bgm.en),
-        fetchCSV(CSV_FILES.bgm.kr),
-        fetchCSV(CSV_FILES.career.en),
-        fetchCSV(CSV_FILES.career.kr),
-      ]);
-
-      cache.sfx    = { en: sfxEN,    kr: sfxKR    };
-      cache.bgm    = { en: bgmEN,    kr: bgmKR    };
-      cache.career = { en: careerEN, kr: careerKR };
-
-      // 현재 언어로 초기 렌더링
-      renderAll(getCurrentLang());
-
-    } catch (err) {
-      console.error('[data_loader] CSV 로드 오류:', err);
-    }
+    renderAll(getCurrentLang());
+    await Promise.allSettled(Object.entries(CSV_FILES).flatMap(([category, paths]) =>
+      Object.entries(paths).map(([lang, path]) => loadCategory(category, lang, path))
+    ));
   }
 
   function getCurrentLang() {
@@ -355,10 +429,8 @@
 
   // 외부에서 호출 가능한 재렌더링 함수 (언어 전환 시 script.js가 호출)
   function renderAll(lang) {
-    const l = (lang === 'en') ? 'en' : 'kr';
-    if (cache.sfx[l])    renderSFX(cache.sfx[l]);
-    if (cache.bgm[l])    renderBGM(cache.bgm[l]);
-    if (cache.career[l]) renderCareer(cache.career[l]);
+    const selected = lang === 'en' ? 'en' : 'kr';
+    Object.keys(CSV_FILES).forEach(category => renderCategory(category, selected));
   }
 
   // 전역 노출
